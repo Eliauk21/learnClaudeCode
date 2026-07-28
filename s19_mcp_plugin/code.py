@@ -3,7 +3,7 @@
 s19: MCP Tools — MCPClient + tool discovery + assemble_tool_pool.
 
 Run:  python s19_mcp_plugin/code.py
-Need: pip install anthropic python-dotenv + .env with ANTHROPIC_API_KEY
+Need: pip install openai python-dotenv + .env with OPENAI_API_KEY
 
 Changes from s18:
   - MCPClient class: discovers tools, calls tools via mock handler
@@ -21,7 +21,10 @@ ASCII flow:
   agent_loop uses assembled pool
 """
 
+from __future__ import annotations
+
 import os, subprocess, json, time, random, threading, re
+import sys
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass, asdict, field
@@ -32,16 +35,49 @@ try:
 except ImportError:
     pass
 
-from anthropic import Anthropic
-from dotenv import load_dotenv
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
 
-load_dotenv(override=True)
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+from dotenv import load_dotenv
+from openai_compat import OpenAIChatClient
+
+load_dotenv(PROJECT_ROOT / ".env", override=True)
 
 WORKDIR = Path.cwd()
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
+client = OpenAIChatClient(
+    api_key=os.environ["OPENAI_API_KEY"],
+    base_url=os.getenv("OPENAI_BASE_URL"),
+)
 MODEL = os.environ["MODEL_ID"]
+
+
+_request_rounds = iter(range(1, 1_000_000_000))
+
+
+def json_default(value):
+    """Convert SDK and course objects into printable JSON values."""
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    if hasattr(value, "__dict__"):
+        return vars(value)
+    return str(value)
+
+
+def create_message(**request_payload):
+    round_number = next(_request_rounds)
+
+    print(f"\n========== REQUEST #{round_number} ==========")
+    print(json.dumps(request_payload, indent=2, ensure_ascii=False,
+                     default=json_default))
+    print("=================================\n")
+
+    response = client.messages.create(**request_payload)
+
+    print(f"\n========== RESPONSE #{round_number} ==========")
+    print(response.model_dump_json(indent=2))
+    print("==================================\n")
+    return response
+
 
 # ── Task System ──
 
@@ -283,7 +319,8 @@ def safe_path(p: str, cwd: Path = None) -> Path:
 def run_bash(command: str, cwd: Path = None) -> str:
     try:
         r = subprocess.run(command, shell=True, cwd=cwd or WORKDIR,
-                           capture_output=True, text=True, timeout=120)
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=120)
         out = (r.stdout + r.stderr).strip()
         return out[:50000] if out else "(no output)"
     except subprocess.TimeoutExpired:
@@ -571,7 +608,7 @@ def spawn_teammate_thread(name: str, role: str, prompt: str) -> str:
                         messages.append({"role": "user",
                             "content": "<inbox>" + json.dumps(non_protocol) + "</inbox>"})
                 try:
-                    response = client.messages.create(
+                    response = create_message(
                         model=MODEL, system=system, messages=messages[-20:],
                         tools=sub_tools, max_tokens=8000)
                 except Exception:
@@ -964,7 +1001,7 @@ def agent_loop(messages: list, context: dict):
     system = assemble_system_prompt(context)
     while True:
         try:
-            response = client.messages.create(
+            response = create_message(
                 model=MODEL, system=system, messages=messages,
                 tools=tools, max_tokens=8000)
         except Exception as e:

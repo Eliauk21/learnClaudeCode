@@ -24,11 +24,13 @@ Only one line added to the agent loop:
 Builds on s02 (multi-tool). Usage:
 
     python s03_permission/code.py
-    Needs: pip install anthropic python-dotenv + ANTHROPIC_API_KEY in .env
+    Needs: pip install openai python-dotenv + OPENAI_API_KEY in .env
 """
 
-import os, subprocess
+import json, os, subprocess
+import sys
 from pathlib import Path
+from typing import Optional
 
 try:
     import readline
@@ -39,16 +41,50 @@ try:
 except ImportError:
     pass
 
-from anthropic import Anthropic
-from dotenv import load_dotenv
 
-load_dotenv(override=True)
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from dotenv import load_dotenv
+from openai_compat import OpenAIChatClient
+
+load_dotenv(PROJECT_ROOT / ".env", override=True)
 
 WORKDIR = Path.cwd()
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
+client = OpenAIChatClient(
+    api_key=os.environ["OPENAI_API_KEY"],
+    base_url=os.getenv("OPENAI_BASE_URL"),
+)
 MODEL = os.environ["MODEL_ID"]
+
+
+_request_rounds = iter(range(1, 1_000_000_000))
+
+
+def json_default(value):
+    """Convert SDK and course objects into printable JSON values."""
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    if hasattr(value, "__dict__"):
+        return vars(value)
+    return str(value)
+
+
+def create_message(**request_payload):
+    round_number = next(_request_rounds)
+
+    print(f"\n========== REQUEST #{round_number} ==========")
+    print(json.dumps(request_payload, indent=2, ensure_ascii=False,
+                     default=json_default))
+    print("=================================\n")
+
+    response = client.messages.create(**request_payload)
+
+    print(f"\n========== RESPONSE #{round_number} ==========")
+    print(response.model_dump_json(indent=2))
+    print("==================================\n")
+    return response
+
 
 SYSTEM = f"You are a coding agent at {WORKDIR}. All destructive operations require user approval."
 
@@ -67,14 +103,15 @@ def safe_path(p: str) -> Path:
 def run_bash(command: str) -> str:
     try:
         r = subprocess.run(command, shell=True, cwd=WORKDIR,
-                           capture_output=True, text=True, timeout=120)
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=120)
         out = (r.stdout + r.stderr).strip()
         return out[:50000] if out else "(no output)"
     except subprocess.TimeoutExpired:
         return "Error: Timeout (120s)"
 
 
-def run_read(path: str, limit: int | None = None) -> str:
+def run_read(path: str, limit: Optional[int] = None) -> str:
     try:
         lines = safe_path(path).read_text().splitlines()
         if limit and limit < len(lines):
@@ -146,9 +183,17 @@ TOOL_HANDLERS = {
 # ═══════════════════════════════════════════════════════════
 
 # Gate 1: Hard deny list — always forbidden
-DENY_LIST = ["rm -rf /", "sudo", "shutdown", "reboot", "mkfs", "dd if=", "> /dev/sda"]
+DENY_LIST = [
+    "rm -rf /",   # 递归强制删除根目录
+    "sudo",       # 以更高权限执行命令
+    "shutdown",   # 关机
+    "reboot",     # 重启
+    "mkfs",       # 格式化文件系统
+    "dd if=",     # 使用 dd 直接复制底层数据
+    "> /dev/sda"  # 直接覆盖磁盘设备
+]
 
-def check_deny_list(command: str) -> str | None:
+def check_deny_list(command: str) -> Optional[str]:
     for pattern in DENY_LIST:
         if pattern in command:
             return f"Blocked: '{pattern}' is on the deny list"
@@ -165,7 +210,7 @@ PERMISSION_RULES = [
      "message": "Potentially destructive command"},
 ]
 
-def check_rules(tool_name: str, args: dict) -> str | None:
+def check_rules(tool_name: str, args: dict) -> Optional[str]:
     for rule in PERMISSION_RULES:
         if tool_name in rule["tools"] and rule["check"](args):
             return rule["message"]
@@ -201,7 +246,7 @@ def check_permission(block) -> bool:
 
 def agent_loop(messages: list):
     while True:
-        response = client.messages.create(
+        response = create_message(
             model=MODEL, system=SYSTEM, messages=messages,
             tools=TOOLS, max_tokens=8000,
         )

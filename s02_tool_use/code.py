@@ -3,7 +3,7 @@
 s02: Tool Use — 在 s01 基础上新增 4 个工具 + 分发映射。
 
 运行: python s02_tool_use/code.py
-需要: pip install anthropic python-dotenv + .env 中配置 ANTHROPIC_API_KEY
+需要: pip install openai python-dotenv + .env 中配置 OPENAI_API_KEY
 
 本文件 = s01 的全部代码 + 以下新增:
   + run_read / run_write / run_edit / run_glob 四个工具实现
@@ -13,6 +13,9 @@ s02: Tool Use — 在 s01 基础上新增 4 个工具 + 分发映射。
 循环本身（agent_loop）与 s01 完全一致。
 """
 
+from __future__ import annotations
+
+import json
 import os, subprocess
 from pathlib import Path
 
@@ -25,15 +28,17 @@ try:
 except ImportError:
     pass
 
-from anthropic import Anthropic
 from dotenv import load_dotenv
+from openai import OpenAI
 
-load_dotenv(override=True)
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / ".env", override=True)
 
 WORKDIR = Path.cwd()
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
+client = OpenAI(
+    api_key=os.environ["OPENAI_API_KEY"],
+    base_url=os.getenv("OPENAI_BASE_URL"),
+)
 MODEL = os.environ["MODEL_ID"]
 
 SYSTEM = f"You are a coding agent at {WORKDIR}. Use tools to solve tasks. Act, don't explain."
@@ -131,6 +136,18 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}},
 ]
 
+OPENAI_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": tool["name"],
+            "description": tool["description"],
+            "parameters": tool["input_schema"],
+        },
+    }
+    for tool in TOOLS
+]
+
 # ═══════════════════════════════════════════════════════════
 #  NEW in s02: 工具分发映射（s01 是硬编码 run_bash，现在改为查表）
 # ═══════════════════════════════════════════════════════════
@@ -142,32 +159,50 @@ TOOL_HANDLERS = {
 
 
 # ═══════════════════════════════════════════════════════════
-#  agent_loop — 与 s01 结构完全一致，只改了工具执行那部分
-#  s01: output = run_bash(block.input["command"])
-#  s02: output = TOOL_HANDLERS[block.name](**block.input)
+#  agent_loop — OpenAI Chat Completions 工具调用循环
 # ═══════════════════════════════════════════════════════════
 
-def agent_loop(messages: list):
+def agent_loop(messages: list) -> str:
+    round_number = 0
     while True:
-        response = client.messages.create(
-            model=MODEL, system=SYSTEM, messages=messages,
-            tools=TOOLS, max_tokens=8000,
-        )
-        messages.append({"role": "assistant", "content": response.content})
+        round_number += 1
+        request_payload = {
+            "model": MODEL,
+            "messages": [{"role": "system", "content": SYSTEM}, *messages],
+            "tools": OPENAI_TOOLS,
+        }
 
-        if response.stop_reason != "tool_use":
-            return
+        print(f"\n========== REQUEST #{round_number} ==========")
+        print(json.dumps(request_payload, indent=2, ensure_ascii=False,
+                         default=str))
+        print("=================================\n")
 
-        results = []
-        for block in response.content:
-            if block.type == "tool_use":
-                print(f"\033[33m> {block.name}\033[0m")
-                handler = TOOL_HANDLERS.get(block.name)
-                output = handler(**block.input) if handler else f"Unknown: {block.name}"
-                print(str(output)[:200])
-                results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
+        response = client.chat.completions.create(**request_payload)
 
-        messages.append({"role": "user", "content": results})
+        print(f"\n========== RESPONSE #{round_number} ==========")
+        print(response.model_dump_json(indent=2))
+        print("==================================\n")
+        message = response.choices[0].message
+        messages.append(message.model_dump(exclude_none=True))
+
+        if not message.tool_calls:
+            return message.content or ""
+
+        for tool_call in message.tool_calls:
+            name = tool_call.function.name
+            print(f"\033[33m> {name}\033[0m")
+            try:
+                arguments = json.loads(tool_call.function.arguments)
+                handler = TOOL_HANDLERS.get(name)
+                output = handler(**arguments) if handler else f"Unknown: {name}"
+            except (json.JSONDecodeError, TypeError) as e:
+                output = f"Error: Invalid arguments for {name}: {e}"
+            print(str(output)[:200])
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": str(output),
+            })
 
 
 if __name__ == "__main__":
@@ -183,8 +218,7 @@ if __name__ == "__main__":
         if query.strip().lower() in ("q", "exit", ""):
             break
         history.append({"role": "user", "content": query})
-        agent_loop(history)
-        for block in history[-1]["content"]:
-            if getattr(block, "type", None) == "text":
-                print(block.text)
+        answer = agent_loop(history)
+        if answer:
+            print(answer)
         print()

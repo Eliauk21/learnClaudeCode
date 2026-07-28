@@ -25,11 +25,13 @@ Changes from s04:
   Loop unchanged: new tool auto-dispatches via TOOL_HANDLERS.
 
 Run: python s05_todo_write/code.py
-Needs: pip install anthropic python-dotenv + ANTHROPIC_API_KEY in .env
+Needs: pip install openai python-dotenv + OPENAI_API_KEY in .env
 """
 
 import ast, json, os, subprocess
+import sys
 from pathlib import Path
+from typing import Optional
 
 try:
     import readline
@@ -37,16 +39,49 @@ try:
 except ImportError:
     pass
 
-from anthropic import Anthropic
-from dotenv import load_dotenv
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
 
-load_dotenv(override=True)
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+from dotenv import load_dotenv
+from openai_compat import OpenAIChatClient
+
+load_dotenv(PROJECT_ROOT / ".env", override=True)
 
 WORKDIR = Path.cwd()
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
+client = OpenAIChatClient(
+    api_key=os.environ["OPENAI_API_KEY"],
+    base_url=os.getenv("OPENAI_BASE_URL"),
+)
 MODEL = os.environ["MODEL_ID"]
+
+
+_request_rounds = iter(range(1, 1_000_000_000))
+
+
+def json_default(value):
+    """Convert SDK and course objects into printable JSON values."""
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    if hasattr(value, "__dict__"):
+        return vars(value)
+    return str(value)
+
+
+def create_message(**request_payload):
+    round_number = next(_request_rounds)
+
+    print(f"\n========== REQUEST #{round_number} ==========")
+    print(json.dumps(request_payload, indent=2, ensure_ascii=False,
+                     default=json_default))
+    print("=================================\n")
+
+    response = client.messages.create(**request_payload)
+
+    print(f"\n========== RESPONSE #{round_number} ==========")
+    print(response.model_dump_json(indent=2))
+    print("==================================\n")
+    return response
+
 CURRENT_TODOS: list[dict] = []
 
 # s05 change: SYSTEM prompt adds planning guidance
@@ -70,13 +105,14 @@ def safe_path(p: str) -> Path:
 def run_bash(command: str) -> str:
     try:
         r = subprocess.run(command, shell=True, cwd=WORKDIR,
-                           capture_output=True, text=True, timeout=120)
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=120)
         out = (r.stdout + r.stderr).strip()
         return out[:50000] if out else "(no output)"
     except subprocess.TimeoutExpired:
         return "Error: Timeout (120s)"
 
-def run_read(path: str, limit: int | None = None) -> str:
+def run_read(path: str, limit: Optional[int] = None) -> str:
     try:
         lines = safe_path(path).read_text().splitlines()
         if limit and limit < len(lines):
@@ -209,6 +245,13 @@ def log_hook(block):
     print(f"\033[90m[HOOK] {block.name}\033[0m")
     return None
 
+def large_output_hook(block, output):
+    """PostToolUse: warn on large output."""
+    if len(str(output)) > 100000:
+        print(f"\033[33m[HOOK] Large output from {block.name}: "
+              f"{len(str(output))} chars\033[0m")
+    return None
+
 def context_inject_hook(query: str):
     """UserPromptSubmit: log working directory."""
     print(f"\033[90m[HOOK] UserPromptSubmit: working in {WORKDIR}\033[0m")
@@ -225,6 +268,7 @@ def summary_hook(messages: list):
 register_hook("UserPromptSubmit", context_inject_hook)
 register_hook("PreToolUse", permission_hook)
 register_hook("PreToolUse", log_hook)
+register_hook("PostToolUse", large_output_hook)
 register_hook("Stop", summary_hook)
 
 
@@ -243,7 +287,7 @@ def agent_loop(messages: list):
                              "content": "<reminder>Update your todos.</reminder>"})
             rounds_since_todo = 0
 
-        response = client.messages.create(
+        response = create_message(
             model=MODEL, system=SYSTEM, messages=messages,
             tools=TOOLS, max_tokens=8000,
         )

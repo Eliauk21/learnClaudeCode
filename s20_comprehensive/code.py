@@ -3,7 +3,7 @@
 s20: Comprehensive Agent — all teaching components in one loop.
 
 Run:  python s20_comprehensive/code.py
-Need: pip install anthropic python-dotenv pyyaml + .env with ANTHROPIC_API_KEY
+Need: pip install openai python-dotenv pyyaml + .env with OPENAI_API_KEY
 
 This final chapter intentionally puts the earlier teaching mechanisms back
 together: dispatch, permission, hooks, todo, subagent, skills, compaction,
@@ -11,7 +11,10 @@ memory, prompt assembly, error recovery, task graph, background tasks, cron,
 teams, protocols, autonomous agents, worktrees, and MCP.
 """
 
+from __future__ import annotations
+
 import ast, json, os, subprocess, time, random, threading, re
+import sys
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass, asdict, field
@@ -24,16 +27,49 @@ try:
 except ImportError:
     READLINE_AVAILABLE = False
 
-from anthropic import Anthropic
-from dotenv import load_dotenv
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
 
-load_dotenv(override=True)
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+from dotenv import load_dotenv
+from openai_compat import OpenAIChatClient
+
+load_dotenv(PROJECT_ROOT / ".env", override=True)
 
 WORKDIR = Path.cwd()
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
+client = OpenAIChatClient(
+    api_key=os.environ["OPENAI_API_KEY"],
+    base_url=os.getenv("OPENAI_BASE_URL"),
+)
 MODEL = os.environ["MODEL_ID"]
+
+
+_request_rounds = iter(range(1, 1_000_000_000))
+
+
+def json_default(value):
+    """Convert SDK and course objects into printable JSON values."""
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    if hasattr(value, "__dict__"):
+        return vars(value)
+    return str(value)
+
+
+def create_message(**request_payload):
+    round_number = next(_request_rounds)
+
+    print(f"\n========== REQUEST #{round_number} ==========")
+    print(json.dumps(request_payload, indent=2, ensure_ascii=False,
+                     default=json_default))
+    print("=================================\n")
+
+    response = client.messages.create(**request_payload)
+
+    print(f"\n========== RESPONSE #{round_number} ==========")
+    print(response.model_dump_json(indent=2))
+    print("==================================\n")
+    return response
+
 PRIMARY_MODEL = MODEL
 FALLBACK_MODEL = os.getenv("FALLBACK_MODEL_ID")
 
@@ -391,7 +427,8 @@ def run_bash(command: str, cwd: Path = None,
     # run_in_background is consumed by the dispatcher; direct execution ignores it.
     try:
         r = subprocess.run(command, shell=True, cwd=cwd or WORKDIR,
-                           capture_output=True, text=True, timeout=120)
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=120)
         out = (r.stdout + r.stderr).strip()
         return out[:50000] if out else "(no output)"
     except subprocess.TimeoutExpired:
@@ -771,7 +808,7 @@ def spawn_teammate_thread(name: str, role: str, prompt: str) -> str:
                         messages.append({"role": "user",
                             "content": "<inbox>" + json.dumps(non_protocol) + "</inbox>"})
                 try:
-                    response = client.messages.create(
+                    response = create_message(
                         model=MODEL, system=system, messages=messages[-20:],
                         tools=sub_tools, max_tokens=8000)
                 except Exception:
@@ -1023,7 +1060,7 @@ def has_tool_use(content) -> bool:
 def spawn_subagent(description: str) -> str:
     messages = [{"role": "user", "content": description}]
     for _ in range(30):
-        response = client.messages.create(
+        response = create_message(
             model=MODEL, system=SUB_SYSTEM, messages=messages,
             tools=SUB_TOOLS, max_tokens=8000)
         messages.append({"role": "assistant", "content": response.content})
@@ -1173,7 +1210,7 @@ def summarize_history(messages: list) -> str:
     prompt = ("Summarize this coding-agent conversation so work can continue. "
               "Preserve current goal, key findings, changed files, remaining work, "
               "and user constraints.\n\n" + conversation)
-    response = client.messages.create(
+    response = create_message(
         model=MODEL,
         messages=[{"role": "user", "content": prompt}],
         max_tokens=2000)
@@ -1943,7 +1980,7 @@ def call_llm(messages: list, context: dict, tools: list,
              state: RecoveryState, max_tokens: int):
     system = assemble_system_prompt(context)
     return with_retry(
-        lambda: client.messages.create(
+        lambda: create_message(
             model=state.current_model,
             system=system,
             messages=messages,

@@ -21,10 +21,13 @@ Flow in agent_loop:
 Builds on s08 (context compact). Usage:
 
     python s09_memory/code.py
-    Needs: pip install anthropic python-dotenv + ANTHROPIC_API_KEY in .env
+    Needs: pip install openai python-dotenv + OPENAI_API_KEY in .env
 """
 
+from __future__ import annotations
+
 import os, subprocess, json, time, re
+import sys
 from pathlib import Path
 
 try:
@@ -33,11 +36,13 @@ try:
 except ImportError:
     pass
 
-from anthropic import Anthropic
-from dotenv import load_dotenv
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
 
-load_dotenv(override=True)
-if os.getenv("ANTHROPIC_BASE_URL"): os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+from dotenv import load_dotenv
+from openai_compat import OpenAIChatClient
+
+load_dotenv(PROJECT_ROOT / ".env", override=True)
 
 WORKDIR = Path.cwd()
 MEMORY_DIR = WORKDIR / ".memory"; MEMORY_DIR.mkdir(exist_ok=True)
@@ -45,8 +50,40 @@ MEMORY_INDEX = MEMORY_DIR / "MEMORY.md"
 SKILLS_DIR = WORKDIR / "skills"
 TRANSCRIPT_DIR = WORKDIR / ".transcripts"
 TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
+client = OpenAIChatClient(
+    api_key=os.environ["OPENAI_API_KEY"],
+    base_url=os.getenv("OPENAI_BASE_URL"),
+)
 MODEL = os.environ["MODEL_ID"]
+
+
+_request_rounds = iter(range(1, 1_000_000_000))
+
+
+def json_default(value):
+    """Convert SDK and course objects into printable JSON values."""
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    if hasattr(value, "__dict__"):
+        return vars(value)
+    return str(value)
+
+
+def create_message(**request_payload):
+    round_number = next(_request_rounds)
+
+    print(f"\n========== REQUEST #{round_number} ==========")
+    print(json.dumps(request_payload, indent=2, ensure_ascii=False,
+                     default=json_default))
+    print("=================================\n")
+
+    response = client.messages.create(**request_payload)
+
+    print(f"\n========== RESPONSE #{round_number} ==========")
+    print(response.model_dump_json(indent=2))
+    print("==================================\n")
+    return response
+
 
 
 # ═══════════════════════════════════════════════════════════
@@ -172,7 +209,7 @@ def select_relevant_memories(messages: list, max_items: int = 5) -> list[str]:
     )
 
     try:
-        response = client.messages.create(
+        response = create_message(
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
             max_tokens=200,
@@ -256,7 +293,7 @@ def extract_memories(messages: list):
     )
 
     try:
-        response = client.messages.create(
+        response = create_message(
             model=MODEL, messages=[{"role": "user", "content": prompt}], max_tokens=800
         )
         text = extract_text(response.content).strip()
@@ -306,7 +343,7 @@ def consolidate_memories():
     )
 
     try:
-        response = client.messages.create(
+        response = create_message(
             model=MODEL, messages=[{"role": "user", "content": prompt}], max_tokens=3000
         )
         text = extract_text(response.content).strip()
@@ -362,7 +399,9 @@ def safe_path(p: str) -> Path:
 
 def run_bash(command: str) -> str:
     try:
-        r = subprocess.run(command, shell=True, cwd=WORKDIR, capture_output=True, text=True, timeout=120)
+        r = subprocess.run(command, shell=True, cwd=WORKDIR,
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=120)
         out = (r.stdout + r.stderr).strip()
         return out[:50000] if out else "(no output)"
     except subprocess.TimeoutExpired: return "Error: Timeout (120s)"
@@ -418,7 +457,7 @@ def spawn_subagent(description: str) -> str:
     print(f"\n\033[35m[Subagent spawned]\033[0m")
     messages = [{"role": "user", "content": description}]
     for _ in range(30):
-        response = client.messages.create(model=MODEL, system=SUB_SYSTEM,
+        response = create_message(model=MODEL, system=SUB_SYSTEM,
             messages=messages, tools=SUB_TOOLS, max_tokens=8000)
         messages.append({"role": "assistant", "content": response.content})
         if response.stop_reason != "tool_use": break
@@ -527,7 +566,7 @@ def write_transcript(msgs):
 
 def summarize_history(msgs):
     conv = json.dumps(msgs, default=str)[:80000]
-    r = client.messages.create(model=MODEL, messages=[{"role": "user", "content":
+    r = create_message(model=MODEL, messages=[{"role": "user", "content":
         "Summarize this coding-agent conversation so work can continue.\n"
         "Preserve: 1. current goal, 2. key findings, 3. files changed, 4. remaining work, 5. user constraints.\n\n" + conv}],
         max_tokens=2000)
@@ -610,7 +649,7 @@ def agent_loop(messages: list):
                     **messages[memory_turn],
                     "content": memories_content + "\n\n" + messages[memory_turn]["content"],
                 }
-            response = client.messages.create(
+            response = create_message(
                 model=MODEL, system=system, messages=request_messages, tools=TOOLS, max_tokens=8000
             )
             reactive_retries = 0

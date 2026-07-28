@@ -29,8 +29,8 @@
 
 | 信号 | 含义 | 循环动作 |
 |------|------|---------|
-| `stop_reason == "tool_use"` | 模型举手说"我要用工具" | 执行 → 结果喂回去 → 继续 |
-| `stop_reason != "tool_use"` | 模型说"我做完了" | 退出循环 |
+| `response.output` 包含 `function_call` | 模型举手说"我要用工具" | 执行 → 结果喂回去 → 继续 |
+| 不包含 `function_call` | 模型说"我做完了" | 退出循环 |
 
 ---
 
@@ -47,17 +47,19 @@ messages = [{"role": "user", "content": query}]
 **第 2 步**：将消息和工具定义一起发给 LLM。
 
 ```python
-response = client.messages.create(
-    model=MODEL, system=SYSTEM, messages=messages,
-    tools=TOOLS, max_tokens=8000,
+    response = client.responses.create(
+        model=MODEL, instructions=SYSTEM, input=messages,
+        tools=TOOLS,
 )
 ```
 
 **第 3 步**：追加模型回答，检查它是否调了工具。没调 → 结束。
 
 ```python
-messages.append({"role": "assistant", "content": response.content})
-if response.stop_reason != "tool_use":
+messages.extend(response.output)
+tool_calls = [item for item in response.output
+              if item.type == "function_call"]
+if not tool_calls:
     return
 ```
 
@@ -65,20 +67,20 @@ if response.stop_reason != "tool_use":
 
 ```python
 results = []
-for block in response.content:
-    if block.type == "tool_use":
-        output = run_bash(block.input["command"])
+for call in tool_calls:
+    if call.type == "function_call":
+        output = run_bash(json.loads(call.arguments)["command"])
         results.append({
-            "type": "tool_result",
-            "tool_use_id": block.id,
-            "content": output,
+            "type": "function_call_output",
+            "call_id": call.call_id,
+            "output": output,
         })
 ```
 
 **第 5 步**：把工具结果作为新消息追加，回到第 2 步。
 
 ```python
-messages.append({"role": "user", "content": results})
+messages.extend(results)
 ```
 
 组装为一个完整函数：
@@ -86,25 +88,27 @@ messages.append({"role": "user", "content": results})
 ```python
 def agent_loop(messages):
     while True:
-        response = client.messages.create(
-            model=MODEL, system=SYSTEM, messages=messages,
-            tools=TOOLS, max_tokens=8000,
+        response = client.responses.create(
+            model=MODEL, instructions=SYSTEM, input=messages,
+            tools=TOOLS,
         )
-        messages.append({"role": "assistant", "content": response.content})
+        messages.extend(response.output)
 
-        if response.stop_reason != "tool_use":
+        tool_calls = [item for item in response.output
+                      if item.type == "function_call"]
+        if not tool_calls:
             return
 
         results = []
-        for block in response.content:
-            if block.type == "tool_use":
-                output = run_bash(block.input["command"])
+        for call in tool_calls:
+            if call.type == "function_call":
+                output = run_bash(json.loads(call.arguments)["command"])
                 results.append({
-                    "type": "tool_result",
-                    "tool_use_id": block.id,
-                    "content": output,
+                    "type": "function_call_output",
+                    "call_id": call.call_id,
+                    "output": output,
                 })
-        messages.append({"role": "user", "content": results})
+        messages.extend(results)
 ```
 
 不到 30 行，这就是最小可运行的 agent harness 内核。它不是智能本身，而是让模型能持续行动的最小运行框架，模型负责决策（要不要调工具、调哪个），harness 负责执行（调了就跑、结果喂回去）。后面 18 个章节都在这个循环上叠加机制，循环本身始终不变。
@@ -120,7 +124,7 @@ def agent_loop(messages):
 ```sh
 pip install -r requirements.txt
 cp .env.example .env
-# 编辑 .env，填入 ANTHROPIC_API_KEY 和 MODEL_ID
+# 编辑 .env，填入 OPENAI_API_KEY、OPENAI_BASE_URL 和 MODEL_ID
 ```
 
 **运行**：
@@ -148,14 +152,14 @@ s02 Tool Use → 给它 5 个真正的工具，会发生什么？模型会不会
 <details>
 <summary>深入 CC 源码</summary>
 
-> 以下内容基于 CC 源码 `src/query.ts`（1729 行）的核查。核心差异就两个：CC 不看 `stop_reason` 字段而是检查内容里有没有 tool_use 块（因为流式响应中 stop_reason 不可靠）；CC 有更多的退出路径和恢复策略做生产级保护。
+> 以下内容基于 CC 源码 `src/query.ts`（1729 行）的核查。当前教学版和 CC 都检查响应内容中是否存在工具调用；CC 还有更多退出路径和恢复策略做生产级保护。
 
 **教学版的 30 行 `while True` 就是 CC 1729 行的核心。** 下面每一项都是在这个核心上叠加的保护机制。
 
 <details>
 <summary>一、循环结构差异</summary>
 
-教学版检查 `response.stop_reason`。CC 不把它作为循环继续的唯一依据——流式响应中 `stop_reason` 可能还没更新但内容里已经有 `tool_use` 块了。CC 用 `needsFollowUp` 标志：接收到流式消息时（`query.ts:830-834`），只要检测到 `tool_use` 块就设为 `true`；`QueryEngine.ts` 会从 `message_delta` 捕获真实 `stop_reason` 用于其他逻辑，但 query loop 本身靠 `needsFollowUp` 决定是否继续。
+Responses API 教学版检查 `response.output` 中的 `function_call`。CC 使用类似的内容块检测思路：接收到流式消息时（`query.ts:830-834`），只要检测到 `tool_use` 块就把 `needsFollowUp` 设为 `true`，query loop 靠它决定是否继续。
 
 ```typescript
 // query.ts:554-558
